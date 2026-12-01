@@ -45,6 +45,7 @@ dependencies = [
     "scipy",
     "simplejson",
     "tensorstore",
+    "tokamax",
     "toolz",
     "treescope",
     "typeguard",

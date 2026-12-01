@@ -19,11 +19,10 @@ from hackable_diffusion.lib import test_helpers
 from hackable_diffusion.lib.architecture import attention
 from hackable_diffusion.lib.architecture import sequence_embedders
 import jax
-from jax.experimental.pallas import tpu as pltpu
-import jax.experimental.pallas.ops.tpu.flash_attention as flash
 import jax.numpy as jnp
 import kauldron.ktyping as kt
 import numpy as np
+from tokamax.ops import tpu as tokamax_tpu
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -74,7 +73,7 @@ class AttentionTest(parameterized.TestCase):
 
   def test_heads_spec_no_args_raises(self):
     with self.assertRaisesRegex(
-        ValueError, 'At least num_heads or head_dim must be provided.'
+        ValueError, "At least num_heads or head_dim must be provided."
     ):
       attention.AttentionHeadsSpec()
 
@@ -87,21 +86,21 @@ class AttentionTest(parameterized.TestCase):
   def test_heads_spec_both_specified_mismatch_raises(self):
     heads_spec = attention.AttentionHeadsSpec(num_heads=4, head_dim=32)
     with self.assertRaisesRegex(
-        ValueError, 'Expected embedding_dim=128.*got 256.'
+        ValueError, "Expected embedding_dim=128.*got 256."
     ):
       heads_spec.resolve(256)
 
   def test_heads_spec_non_divisible_head_dim_raises(self):
     heads_spec = attention.AttentionHeadsSpec(head_dim=17)
     with self.assertRaisesRegex(
-        ValueError, 'Embedding dim 128 is not divisible by head_dim 17.'
+        ValueError, "Embedding dim 128 is not divisible by head_dim 17."
     ):
       heads_spec.resolve(self.dim)
 
   def test_heads_spec_non_divisible_num_heads_raises(self):
     heads_spec = attention.AttentionHeadsSpec(num_heads=17)
     with self.assertRaisesRegex(
-        ValueError, 'Embedding dim 128 is not divisible by num_heads 17.'
+        ValueError, "Embedding dim 128 is not divisible by num_heads 17."
     ):
       heads_spec.resolve(self.dim)
 
@@ -367,7 +366,9 @@ class AttentionTest(parameterized.TestCase):
   ):
     """Tests that an invalid mask shape raises a ValueError."""
     module = attention.MultiHeadAttention(
-        attention_heads_spec=attention.AttentionHeadsSpec(num_heads=self.num_heads)
+        attention_heads_spec=attention.AttentionHeadsSpec(
+            num_heads=self.num_heads
+        )
     )
 
     c = self.c if pass_context else None
@@ -695,11 +696,10 @@ class AttentionTest(parameterized.TestCase):
         lambda q, k: forward_fn(module_naive, q, k), x, c
     )
 
-    # 2. Forward and VJP: Flash Attention under TPU interpret mode
-    with pltpu.force_tpu_interpret_mode():
-      out_flash, vjp_fn_flash = jax.vjp(
-          lambda q, k: forward_fn(module_flash, q, k), x, c
-      )
+    # 2. Forward and VJP: Splash Attention
+    out_flash, vjp_fn_flash = jax.vjp(
+        lambda q, k: forward_fn(module_flash, q, k), x, c
+    )
 
     # Assert Forward Correctness
     np.testing.assert_allclose(out_flash, out_naive, atol=1e-5, rtol=1e-5)
@@ -708,46 +708,32 @@ class AttentionTest(parameterized.TestCase):
     g = jax.random.normal(rng_grad, out_naive.shape)
     dx_naive, dc_naive = vjp_fn_naive(g)
 
-    with pltpu.force_tpu_interpret_mode():
-      dx_flash, dc_flash = vjp_fn_flash(g)
+    dx_flash, dc_flash = vjp_fn_flash(g)
 
     # Assert VJP Correctness (Gradients of inputs)
     np.testing.assert_allclose(dx_flash, dx_naive, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(dc_flash, dc_naive, atol=1e-5, rtol=1e-5)
 
-  def test_flash_attention_fails_without_tpu_or_interpreter(self):
-    """Verifies that Flash Attention fails when run on CPU without interpreter."""
-    spec = attention.AttentionHeadsSpec(
-        num_heads=self.num_heads,
-        use_flash_attention=True,
-    )
-    module = attention.MultiHeadAttention(attention_heads_spec=spec)
-    x = jnp.ones((self.batch_size, self.seq_len_q, self.dim))
-    # We force interpret mode to None, which disables CPU interpreter emulation.
-    with pltpu.force_tpu_interpret_mode(None):  # type: ignore[wrong-arg-types]
-      with self.assertRaises((ValueError, RuntimeError)):
-        variables = module.init(self.rng, x, None)
-        module.apply(variables, x, None)
-
   def test_flash_attention_invalid_block_k_raises_error(self):
     """Verifies that block_k not divisible by 128 raises error in Flash Attention."""
-    invalid_block_sizes = flash.BlockSizes(
-        block_q=128,
-        block_k_major=128,
-        block_k=64,  # 64 is not a multiple of 128
-        block_b=1,
-    )
-    spec = attention.AttentionHeadsSpec(
-        num_heads=self.num_heads,
-        use_flash_attention=True,
-        block_sizes=invalid_block_sizes,
-    )
-
-    module = attention.MultiHeadAttention(attention_heads_spec=spec)
-    x = jnp.ones((self.batch_size, self.seq_len_q, self.dim))
-    mask = jnp.ones((self.batch_size, self.seq_len_q), dtype=jnp.bool_)
-
     with self.assertRaises((NotImplementedError, ValueError, RuntimeError)):
+      invalid_block_sizes = tokamax_tpu.SplashAttentionConfig(
+          block_q=128,
+          block_kv=128,
+          block_kv_compute=64,  # 64 is not a multiple of 128
+          q_layout=1,
+          k_layout=1,
+          v_layout=1,
+          use_experimental_scheduler=True,
+      )
+      spec = attention.AttentionHeadsSpec(
+          num_heads=self.num_heads,
+          use_flash_attention=True,
+          block_sizes=invalid_block_sizes,
+      )
+      module = attention.MultiHeadAttention(attention_heads_spec=spec)
+      x = jnp.ones((self.batch_size, self.seq_len_q, self.dim))
+      mask = jnp.ones((self.batch_size, self.seq_len_q), dtype=jnp.bool_)
       variables = module.init(self.rng, x, None, mask=mask)
       module.apply(variables, x, None, mask=mask)
 
@@ -767,10 +753,9 @@ class AttentionTest(parameterized.TestCase):
     ):
       module.init(self.rng, self.x, None, is_training=True)
 
-    # Initialize with is_training=False under interpret mode, then verify
+    # Initialize with is_training=False, then verify
     # exception during apply with is_training=True
-    with pltpu.force_tpu_interpret_mode():
-      variables = module.init(self.rng, self.x, None, is_training=False)
+    variables = module.init(self.rng, self.x, None, is_training=False)
     with self.assertRaisesRegex(
         ValueError, "Flash attention is not supported with dropout."
     ):
