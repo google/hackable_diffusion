@@ -16,17 +16,17 @@
 
 import dataclasses
 import math
-from typing import Literal
+from typing import Any, Literal
 import warnings
 
 import flax.linen as nn
 from hackable_diffusion.lib import hd_typing
 from hackable_diffusion.lib.architecture import sequence_embedders
 import jax
-import jax.experimental.pallas.ops.tpu.flash_attention as flash
 import jax.numpy as jnp
 import kauldron.ktyping as kt
-
+from tokamax import ops as tokamax_ops
+from tokamax.ops import tpu as tokamax_tpu
 
 ################################################################################
 # MARK: Type Aliases
@@ -73,7 +73,7 @@ class AttentionHeadsSpec:
   num_heads: int | None = None
   head_dim: int | None = None
   use_flash_attention: bool = False
-  block_sizes: flash.BlockSizes | None = None
+  block_sizes: tokamax_tpu.SplashAttentionConfig | None = None
 
   def __post_init__(self):
     if not self.num_heads and not self.head_dim:
@@ -193,9 +193,9 @@ def _flash_dot_product_attention(
     rescale: float | Float["..."],  # pyrefly: ignore[bad-index, not-a-type]
     *,
     mask: Bool["batch sequence_key"] | None = None,
-    block_sizes: flash.BlockSizes | None = None,
+    block_sizes: tokamax_tpu.SplashAttentionConfig | None = None,
 ) -> Float["batch sequence_query head_dim_concat"]:
-  """Broadcasts mask to SegmentIds and performs flash attention.
+  """Broadcasts mask to SegmentIds and performs splash attention.
 
   Prevents quadratic attention memory usage and full intermediate and mask
   materialization in HBM as done by _dot_product_attention.
@@ -207,20 +207,17 @@ def _flash_dot_product_attention(
     rescale: Rescale factor for the attention scores.
     mask: Mask tensor. Mask is True for tokens we want to keep and False for
       tokens we want to mask. If None, no masking is performed.
-    block_sizes: Block sizes for FlashAttention. If None, default block size of
-      128 for Q and K is used. Block sizes must be divisible by 128 for TPU
-      Flash Attention; they can be increased from 128 to decrease inter-block
-      communication latency and increase MFU contingent on VMEM capacity and
-      sequence length.
+    block_sizes: Block sizes for SplashAttention. If None, default block sizes
+      are used. Block sizes must be divisible by 128 for TPU Splash Attention;
+      they can be increased from 128 to decrease inter-block communication
+      latency and increase MFU contingent on VMEM capacity and sequence length.
 
   Returns:
     The output tensor.
   """
   b, seq_len_q, seq_len_kv = q.shape[0], q.shape[2], k.shape[2]
   bq, bkm = (
-      (block_sizes.block_q, block_sizes.block_k_major)
-      if block_sizes
-      else (128, 128)
+      (block_sizes.block_q, block_sizes.block_kv) if block_sizes else (128, 128)
   )
   pad_q, pad_k = (bq - (seq_len_q % bq)) % bq, (bkm - (seq_len_kv % bkm)) % bkm
 
@@ -238,16 +235,21 @@ def _flash_dot_product_attention(
         jnp.arange(1, mask_padded.shape[1] + 1, dtype=jnp.int32),
     )
     q_seg = jnp.zeros((b, seq_len_q + pad_q), dtype=jnp.int32)
-    segment_ids = flash.SegmentIds(q=q_seg, kv=kv_seg)
+    segment_ids = (q_seg, kv_seg)
 
-  attn_output = flash.flash_attention(
-      q_padded,
+  q_scaled = (q_padded * rescale).astype(q_padded.dtype)
+  impl: Any = (
+      (tokamax_tpu.SplashAttention(config=block_sizes), "base")
+      if block_sizes is not None
+      else None
+  )
+  attn_output = tokamax_ops.splash_attention(
+      q_scaled,
       k_padded,
       v_padded,
       segment_ids=segment_ids,
-      causal=False,
-      sm_scale=float(rescale),
-      block_sizes=block_sizes,
+      is_causal=False,
+      implementation=impl,
   )
   return (
       attn_output[:, :, :seq_len_q, :]
