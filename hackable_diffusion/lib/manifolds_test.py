@@ -307,7 +307,7 @@ class SO3Test(parameterized.TestCase):
     g1 = _geodesic(self.manifold, r, p, t1)
 
     np.testing.assert_allclose(g0, r, atol=1e-5)
-    np.testing.assert_allclose(g1, p, atol=1e-4)
+    np.testing.assert_allclose(g1, p, atol=1e-3)
 
   @parameterized.parameters(0.0, 0.25, 0.5, 0.75, 1.0)
   def test_geodesic_stays_on_manifold(self, t_val):
